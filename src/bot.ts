@@ -425,9 +425,14 @@ export class TeamBot {
     return { id: member.id, displayName: member.displayName, username: member.user.username };
   }
 
-  private async fetchPugMemberVoiceState(guild: Guild, userId: string) {
+  private async fetchPugMemberVoiceState(guild: Guild, userId: string, options: { force?: boolean } = {}) {
     const member = guild.members.cache.get(userId) ?? (await guild.members.fetch(userId).catch(() => null));
     const cachedChannelId = member?.voice.channelId ?? null;
+    // The GuildVoiceStates intent keeps member.voice.channelId live via VOICE_STATE_UPDATE gateway
+    // events, so the cache is authoritative for "which voice channel is this user in". Default to it and
+    // avoid a per-player REST round-trip on every move/poll. Pass { force: true } only where a stale read
+    // could be costly (e.g. confirming a straggler before an abandon penalty).
+    if (!options.force) return { member, channelId: cachedChannelId };
     const voiceState = await guild.voiceStates.fetch(userId, { force: true }).catch((error) => {
       if (isDiscordNotFoundError(error)) return null;
       console.warn(`Unable to fetch fresh voice state for PUG player ${userId}; falling back to cache:`, error);
@@ -1036,17 +1041,16 @@ export class TeamBot {
 
     const fetchedPlayers = await Promise.all(playerIds.map(async (playerId) => this.fetchPugMemberVoiceState(guild, playerId)));
     const playerUsernames = new Map(playerIds.map((playerId, index) => [playerId, fetchedPlayers[index].member?.user.username ?? players[index].username]));
-    const playerRanks = await this.buildPugPlayerRanks(guild, playerIds);
-    const now = new Date().toISOString();
-    const match: PugMatch = { id: matchId, size, playerIds, playerUsernames, playerRankLabels: playerRanks.labels, playerRankRoleIds: playerRanks.roleIds, categoryId: category.id, queueVoiceChannelId: queueVoice.id, textChannelId: text.id, teamVoiceChannelIds: [], modeVotes: new Map(), votes: new Map(), createdAt: now, updatedAt: now };
-    await this.applyPugRankRoles(guild, playerRanks.assignments);
-    this.pugMatches.set(matchId, match);
-    await this.store.upsertPugMatchLog(this.toPugMatchLog(match));
-    await this.updatePugLobbyChannelName(guild).catch((error) => console.warn('Unable to update PUG lobby in-match count after match start:', error));
 
-    await Promise.all(players.map(async (player, index) => {
+    // Dispatch the voice moves first and let nothing non-essential gate them. Discord rate-limits member
+    // moves per guild (one shared bucket for PATCH /guilds/{id}/members/{id}), so any REST call issued
+    // before or alongside the moves only delays the first move and steals slots from that scarce bucket.
+    // Rank-role assignment, the match-log write and the lobby rename are cosmetic/bookkeeping and run
+    // after the moves are dispatched.
+    const movePromise = Promise.all(players.map(async (player, index) => {
       const { member, channelId } = fetchedPlayers[index];
       if (!member) return;
+      if (channelId === queueVoice.id) return;
       if (channelId) {
         const moved = await member.voice.setChannel(queueVoice, 'PUG queue filled').then(() => true, (error) => {
           console.warn(`Unable to move PUG player ${player.userId}:`, error);
@@ -1056,6 +1060,19 @@ export class TeamBot {
       }
       await member.send({ content: `Your PUG queue is ready in **${guild.name}**. Join ${queueVoice.toString()} so the match can begin.` }).catch((error) => console.warn(`Unable to DM PUG player ${player.userId}:`, error));
     }));
+
+    const playerRanks = await this.buildPugPlayerRanks(guild, playerIds);
+    const now = new Date().toISOString();
+    const match: PugMatch = { id: matchId, size, playerIds, playerUsernames, playerRankLabels: playerRanks.labels, playerRankRoleIds: playerRanks.roleIds, categoryId: category.id, queueVoiceChannelId: queueVoice.id, textChannelId: text.id, teamVoiceChannelIds: [], modeVotes: new Map(), votes: new Map(), createdAt: now, updatedAt: now };
+    this.pugMatches.set(matchId, match);
+    await this.store.upsertPugMatchLog(this.toPugMatchLog(match));
+
+    await movePromise;
+    // Rank-role edits share the per-guild member rate-limit bucket with the moves, so run them strictly
+    // after the moves rather than concurrently; the lobby rename is throttle-prone (2/10min) and must
+    // never gate motion. Failures here are cosmetic and should not abort an already-started match.
+    await this.applyPugRankRoles(guild, playerRanks.assignments).catch((error) => console.warn('Unable to assign PUG rank roles after match start:', error));
+    await this.updatePugLobbyChannelName(guild).catch((error) => console.warn('Unable to update PUG lobby in-match count after match start:', error));
 
     await text.send({ content: `${playerIds.map((id) => `<@${id}>`).join(' ')} PUG queue is full. Waiting for everyone to join ${queueVoice.toString()} before team selection starts.`, allowedMentions: { users: playerIds } });
     await this.waitForPugPlayersInQueue(guild, match);
@@ -1090,10 +1107,19 @@ export class TeamBot {
     const firstUnreplacedMissingAt = new Map<string, number>();
 
     while (this.pugMatches.has(match.id)) {
-      const missingPlayerIds: string[] = [];
-      for (const userId of match.playerIds) {
-        const { channelId } = await this.fetchPugMemberVoiceState(guild, userId);
-        if (channelId !== match.queueVoiceChannelId) missingPlayerIds.push(userId);
+      const polledPlayerIds = [...match.playerIds];
+      const polledStates = await Promise.all(polledPlayerIds.map((userId) => this.fetchPugMemberVoiceState(guild, userId)));
+      let missingPlayerIds = polledPlayerIds.filter((userId, index) => polledStates[index].channelId !== match.queueVoiceChannelId);
+
+      // The bulk check above reads the gateway-maintained voice-state cache. Before treating anyone as
+      // missing — which can escalate to an abandon penalty — confirm the stragglers with a forced REST
+      // fetch so a momentarily stale cache can never wrongly penalize a player who has actually joined.
+      if (missingPlayerIds.length) {
+        const confirmed = await Promise.all(missingPlayerIds.map(async (userId) => {
+          const { channelId } = await this.fetchPugMemberVoiceState(guild, userId, { force: true });
+          return channelId === match.queueVoiceChannelId ? null : userId;
+        }));
+        missingPlayerIds = confirmed.filter((userId): userId is string => userId !== null);
       }
 
       if (!missingPlayerIds.length) return;
@@ -1230,7 +1256,11 @@ export class TeamBot {
     const { member, channelId } = await this.fetchPugMemberVoiceState(guild, replacement.userId);
     const queueVoice = await guild.channels.fetch(match.queueVoiceChannelId).catch(() => null);
     if (member && queueVoice?.type === ChannelType.GuildVoice) {
-      const moved = channelId ? await member.voice.setChannel(queueVoice, 'PUG replacement added').then(() => true, () => false) : false;
+      const moved = !channelId
+        ? false
+        : channelId === queueVoice.id
+          ? true
+          : await member.voice.setChannel(queueVoice, 'PUG replacement added').then(() => true, () => false);
       if (!moved) await member.send({ content: `You are replacing a player who did not join in time for a PUG match in **${guild.name}**. Join ${queueVoice.toString()} now.` }).catch(() => undefined);
     }
     const text = await guild.channels.fetch(match.textChannelId).catch(() => null);
@@ -1632,7 +1662,7 @@ export class TeamBot {
     await Promise.all(teams.flatMap((team, index) =>
       team.map(async (userId) => {
         const { member, channelId } = await this.fetchPugMemberVoiceState(guild, userId);
-        if (member && channelId) await member.voice.setChannel(channels[index], 'PUG teams assigned').catch(() => undefined);
+        if (member && channelId && channelId !== channels[index].id) await member.voice.setChannel(channels[index], 'PUG teams assigned').catch(() => undefined);
       })
     ));
   }
@@ -2125,7 +2155,7 @@ export class TeamBot {
       await Promise.all([...voiceChannelIds].map(async (channelId) => {
         const channel = await guild.channels.fetch(channelId).catch(() => null);
         if (!channel || channel.type !== ChannelType.GuildVoice) return;
-        await Promise.all(channel.members.map((member) => member.voice.setChannel(lobby, reason).catch(() => undefined)));
+        await Promise.all(channel.members.filter((member) => member.voice.channelId !== lobby.id).map((member) => member.voice.setChannel(lobby, reason).catch(() => undefined)));
       }));
     } finally {
       releaseReturnLock();
