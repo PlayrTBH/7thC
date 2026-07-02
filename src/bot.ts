@@ -1,5 +1,7 @@
 import {
   ActionRowBuilder,
+  type ChatInputApplicationCommandData,
+  ApplicationCommandOptionType,
   ButtonBuilder,
   ButtonStyle,
   EmbedBuilder,
@@ -36,6 +38,12 @@ const PUG_VOTE_REPOST_MS = 12 * 1000;
 const PUG_MAP_BAN_TURN_MS = 30 * 1000;
 const PUG_QUEUE_COUNTDOWN_REFRESH_MS = 1000;
 const PUG_DEAD_MATCH_MS = 60 * 60 * 1000;
+// Absolute safety net: no match — in any phase — may stay "ongoing" longer than this
+// after it was created. Longer than any real PUG so it never cancels an active match,
+// but bounded so a match that stalls before the result-vote phase (e.g. players never
+// finish joining, mode/draft/map-ban never completes, or match setup threw) can never
+// leak its Discord channels forever.
+const PUG_MATCH_MAX_LIFETIME_MS = 3 * 60 * 60 * 1000;
 const PUG_LEADERBOARD_REFRESH_MS = 3 * 60 * 60 * 1000;
 const pugCategoryName = 'Pugs';
 const pugLeaderboardChannelName = 'leaderboard';
@@ -50,7 +58,7 @@ type PugCaptainDraft = PugCaptainDraftState;
 type PugMapBan = PugMapBanState & { timer?: NodeJS.Timeout };
 type PugRankTransition = { before: PugRankDefinition; after: PugRankDefinition };
 type PugEloResult = { changes: PugEloChange[]; teamTotals: number[]; rankTransitions: Map<string, PugRankTransition> };
-type PugMatch = { id: string; size: PugQueueSize; playerIds: string[]; playerUsernames: Map<string, string>; playerRankLabels: Map<string, string>; playerRankRoleIds: Map<string, string>; categoryId: string; queueVoiceChannelId: string; textChannelId: string; teamVoiceChannelIds: string[]; modeVotes: Map<string, PugTeamMode>; selectedMode?: PugTeamMode; modeVoteMessageId?: string; modeVoteRefreshTimer?: NodeJS.Timeout; captainDraft?: PugCaptainDraft; teams?: string[][]; map?: string; mapBan?: PugMapBan; voteMode?: PugVoteMode; voteMessageId?: string; voteRefreshTimer?: NodeJS.Timeout; deadMatchTimer?: NodeJS.Timeout; voteStartedAt?: string; votes: Map<string, string>; teamEloTotals?: number[]; eloChanges?: PugEloChange[]; createdAt: string; updatedAt: string };
+type PugMatch = { id: string; size: PugQueueSize; playerIds: string[]; playerUsernames: Map<string, string>; playerRankLabels: Map<string, string>; playerRankRoleIds: Map<string, string>; categoryId: string; queueVoiceChannelId: string; textChannelId: string; teamVoiceChannelIds: string[]; modeVotes: Map<string, PugTeamMode>; selectedMode?: PugTeamMode; modeVoteMessageId?: string; modeVoteRefreshTimer?: NodeJS.Timeout; captainDraft?: PugCaptainDraft; teams?: string[][]; map?: string; mapBan?: PugMapBan; voteMode?: PugVoteMode; voteMessageId?: string; voteRefreshTimer?: NodeJS.Timeout; deadMatchTimer?: NodeJS.Timeout; matchLifetimeTimer?: NodeJS.Timeout; voteStartedAt?: string; votes: Map<string, string>; teamEloTotals?: number[]; eloChanges?: PugEloChange[]; createdAt: string; updatedAt: string };
 
 const activityTypeMap: Record<BotActivityType, ActivityType.Playing | ActivityType.Watching | ActivityType.Listening | ActivityType.Competing> = {
   Playing: ActivityType.Playing,
@@ -101,6 +109,15 @@ export class TeamBot {
             await this.handleEloCommand(interaction);
           } catch (error) {
             const message = error instanceof Error ? error.message : 'Unable to look up your ELO.';
+            if (interaction.deferred || interaction.replied) await interaction.editReply({ content: message }).catch(() => undefined);
+            else await interaction.reply({ content: message, flags: MessageFlags.Ephemeral }).catch(() => undefined);
+          }
+        }
+        if (interaction.commandName === 'pug-admin-role') {
+          try {
+            await this.handlePugAdminRoleCommand(interaction);
+          } catch (error) {
+            const message = error instanceof Error ? error.message : 'Unable to update the PUG administrator role.';
             if (interaction.deferred || interaction.replied) await interaction.editReply({ content: message }).catch(() => undefined);
             else await interaction.reply({ content: message, flags: MessageFlags.Ephemeral }).catch(() => undefined);
           }
@@ -180,11 +197,27 @@ export class TeamBot {
 
   private async registerPugCommands() {
     const guild = await this.getGuild();
-    const definition = { name: 'elo', description: 'Show your persistent PUG ELO rating.' };
+    const definitions: ChatInputApplicationCommandData[] = [
+      { name: 'elo', description: 'Show your persistent PUG ELO rating.' },
+      {
+        name: 'pug-admin-role',
+        description: 'Set or clear the role allowed to manage PUGs (server owner or bot developer only).',
+        options: [
+          {
+            name: 'role',
+            description: 'Role to grant PUG administrator access. Leave empty to clear the current role.',
+            type: ApplicationCommandOptionType.Role,
+            required: false
+          }
+        ]
+      }
+    ];
     const commands = await guild.commands.fetch().catch(() => null);
-    const existing = commands?.find((command) => command.name === 'elo');
-    if (existing) await existing.edit(definition).catch((error) => console.warn('Unable to update /elo command:', error));
-    else await guild.commands.create(definition).catch((error) => console.warn('Unable to register /elo command:', error));
+    for (const definition of definitions) {
+      const existing = commands?.find((command) => command.name === definition.name);
+      if (existing) await existing.edit(definition).catch((error) => console.warn(`Unable to update /${definition.name} command:`, error));
+      else await guild.commands.create(definition).catch((error) => console.warn(`Unable to register /${definition.name} command:`, error));
+    }
   }
 
   private async restoreOngoingPugMatches() {
@@ -242,6 +275,7 @@ export class TeamBot {
         updatedAt: log.updatedAt
       };
       this.pugMatches.set(match.id, match);
+      this.armPugMatchWatchdog(match);
       await this.store.upsertPugMatchLog(this.toPugMatchLog(match));
       this.resumePugMatch(guild, match).catch((error) => console.warn(`Unable to resume PUG match ${match.id}:`, error));
     }
@@ -398,6 +432,33 @@ export class TeamBot {
     await this.store.setPugEloRating(interaction.user.id, rating.rating, interaction.user.username);
     await this.syncPugRankRolesForUsers([interaction.user.id]).catch((error) => console.warn('Unable to sync PUG rank role after /elo:', error));
     await interaction.reply({ content: `Your PUG ELO is **${formatElo(rating.rating)}**.`, flags: MessageFlags.Ephemeral });
+  }
+
+  private async handlePugAdminRoleCommand(interaction: import('discord.js').ChatInputCommandInteraction) {
+    const guild = await this.getGuild();
+    const isOwner = guild.ownerId === interaction.user.id;
+    const isDeveloper = interaction.user.id === DEVELOPER_DISCORD_USER_ID;
+    if (!isOwner && !isDeveloper) {
+      throw new Error('Only the Discord server owner or the bot developer can change the PUG administrator role.');
+    }
+
+    const role = interaction.options.getRole('role');
+    if (role) {
+      if (role.id === guild.roles.everyone.id) throw new Error('Pick a specific role rather than @everyone.');
+      await this.store.updateAdministratorSettings({ adminRoleId: role.id });
+      await interaction.reply({
+        content: `PUG administrator role set to <@&${role.id}>. Members with that role can now manage PUGs.`,
+        flags: MessageFlags.Ephemeral,
+        allowedMentions: { parse: [] }
+      });
+      return;
+    }
+
+    await this.store.updateAdministratorSettings({ adminRoleId: undefined });
+    await interaction.reply({
+      content: 'PUG administrator role cleared. Only the Discord server owner can manage PUGs until a new role is set with /pug-admin-role.',
+      flags: MessageFlags.Ephemeral
+    });
   }
 
 
@@ -1066,18 +1127,26 @@ export class TeamBot {
     const match: PugMatch = { id: matchId, size, playerIds, playerUsernames, playerRankLabels: playerRanks.labels, playerRankRoleIds: playerRanks.roleIds, categoryId: category.id, queueVoiceChannelId: queueVoice.id, textChannelId: text.id, teamVoiceChannelIds: [], modeVotes: new Map(), votes: new Map(), createdAt: now, updatedAt: now };
     this.pugMatches.set(matchId, match);
     await this.store.upsertPugMatchLog(this.toPugMatchLog(match));
+    this.armPugMatchWatchdog(match);
 
-    await movePromise;
-    // Rank-role edits share the per-guild member rate-limit bucket with the moves, so run them strictly
-    // after the moves rather than concurrently; the lobby rename is throttle-prone (2/10min) and must
-    // never gate motion. Failures here are cosmetic and should not abort an already-started match.
-    await this.applyPugRankRoles(guild, playerRanks.assignments).catch((error) => console.warn('Unable to assign PUG rank roles after match start:', error));
-    await this.updatePugLobbyChannelName(guild).catch((error) => console.warn('Unable to update PUG lobby in-match count after match start:', error));
+    try {
+      await movePromise;
+      // Rank-role edits share the per-guild member rate-limit bucket with the moves, so run them strictly
+      // after the moves rather than concurrently; the lobby rename is throttle-prone (2/10min) and must
+      // never gate motion. Failures here are cosmetic and should not abort an already-started match.
+      await this.applyPugRankRoles(guild, playerRanks.assignments).catch((error) => console.warn('Unable to assign PUG rank roles after match start:', error));
+      await this.updatePugLobbyChannelName(guild).catch((error) => console.warn('Unable to update PUG lobby in-match count after match start:', error));
 
-    await text.send({ content: `${playerIds.map((id) => `<@${id}>`).join(' ')} PUG queue is full. Waiting for everyone to join ${queueVoice.toString()} before team selection starts.`, allowedMentions: { users: playerIds } });
-    await this.waitForPugPlayersInQueue(guild, match);
-    if (!this.pugMatches.has(match.id)) return;
-    await this.sendPugModeVotePrompt(text, match, `${match.playerIds.map((id) => `<@${id}>`).join(' ')} everyone is in the queue voice channel. Vote on how teams should be created. A majority vote decides the team selection mode.`);
+      await text.send({ content: `${playerIds.map((id) => `<@${id}>`).join(' ')} PUG queue is full. Waiting for everyone to join ${queueVoice.toString()} before team selection starts.`, allowedMentions: { users: playerIds } });
+      await this.waitForPugPlayersInQueue(guild, match);
+      if (!this.pugMatches.has(match.id)) return;
+      await this.sendPugModeVotePrompt(text, match, `${match.playerIds.map((id) => `<@${id}>`).join(' ')} everyone is in the queue voice channel. Vote on how teams should be created. A majority vote decides the team selection mode.`);
+    } catch (error) {
+      // Without this, a throw here (transient Discord error, gateway reconnect, rate limit) would leave the
+      // match stuck "ongoing" with its channels orphaned forever. Clean it up instead.
+      console.warn(`PUG match ${match.id} failed during setup or the queue-join wait; cleaning it up:`, error);
+      await this.cancelStalledPugMatch(match, 'Canceled after an error during match setup').catch((cleanupError) => console.warn(`Unable to clean up failed PUG match ${match.id}:`, cleanupError));
+    }
   }
 
   private async buildPugPlayerRanks(guild: Guild, playerIds: string[]) {
@@ -1815,6 +1884,43 @@ export class TeamBot {
     this.stopPugModeVoteReposter(match);
     this.stopPugMapBanTimer(match);
     this.stopPugResultVoteReposter(match);
+    this.clearPugMatchWatchdog(match);
+  }
+
+  private clearPugMatchWatchdog(match: PugMatch) {
+    if (!match.matchLifetimeTimer) return;
+    clearTimeout(match.matchLifetimeTimer);
+    match.matchLifetimeTimer = undefined;
+  }
+
+  // Absolute safety net covering every phase of a match's life. Keyed off createdAt so it
+  // survives restarts (re-armed on restore) and admin reset/force actions (which keep the
+  // same match), and never fires for a match that has already been cleaned up.
+  private armPugMatchWatchdog(match: PugMatch) {
+    this.clearPugMatchWatchdog(match);
+    const createdAt = Date.parse(match.createdAt);
+    const elapsed = Number.isFinite(createdAt) ? Date.now() - createdAt : 0;
+    const delay = Math.max(PUG_VOTE_REPOST_MS, PUG_MATCH_MAX_LIFETIME_MS - elapsed);
+    match.matchLifetimeTimer = setTimeout(() => {
+      this.cancelStalledPugMatch(match, 'Canceled automatically after exceeding the maximum PUG match lifetime')
+        .catch((error) => console.warn(`Unable to clean up stalled PUG match ${match.id}:`, error));
+    }, delay);
+  }
+
+  private async cancelStalledPugMatch(match: PugMatch, reason: string) {
+    if (!this.pugMatches.has(match.id)) return;
+    const guild = await this.getGuild();
+    const text = await guild.channels.fetch(match.textChannelId).catch(() => null);
+    if (text?.type === ChannelType.GuildText) {
+      await text.send('This PUG match stalled and is being cleaned up automatically. No ELO changes or penalties were applied.').catch(() => undefined);
+    }
+    this.stopPugVoteTimers(match);
+    const endedAt = new Date().toISOString();
+    match.updatedAt = endedAt;
+    await this.store.upsertPugMatchLog(this.toPugMatchLog(match, { status: 'deleted', result: reason, endedAt }));
+    this.pugMatches.delete(match.id);
+    await this.updatePugLobbyChannelName(guild).catch((error) => console.warn('Unable to update PUG lobby in-match count after stalled match cleanup:', error));
+    await this.cleanupPugMatchChannels(match, reason);
   }
 
   private async repostPugResultVoteMessage(match: PugMatch) {
@@ -1994,6 +2100,7 @@ export class TeamBot {
     if (!text || text.type !== ChannelType.GuildText) throw new Error('PUG match text channel is not available.');
 
     this.stopPugVoteTimers(match);
+    this.armPugMatchWatchdog(match);
     await this.deletePugTeamVoiceChannels(guild, match, 'PUG match reset by administrator');
     match.modeVotes.clear();
     match.selectedMode = undefined;
@@ -2028,6 +2135,7 @@ export class TeamBot {
     if (!text || text.type !== ChannelType.GuildText) throw new Error('PUG match text channel is not available.');
 
     this.stopPugVoteTimers(match);
+    this.armPugMatchWatchdog(match);
     match.selectedMode = 'random';
     match.captainDraft = undefined;
     match.votes.clear();
@@ -2048,6 +2156,7 @@ export class TeamBot {
     if (!text || text.type !== ChannelType.GuildText) throw new Error('PUG match text channel is not available.');
 
     this.stopPugVoteTimers(match);
+    this.armPugMatchWatchdog(match);
     await this.deletePugTeamVoiceChannels(guild, match, 'PUG captains changed by administrator');
     match.selectedMode = 'captains';
     match.teams = undefined;
