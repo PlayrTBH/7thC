@@ -84,6 +84,11 @@ export class TeamBot {
   private readonly pugQueueCountdowns = new Map<PugQueueSize, PugQueueCountdown>();
   private readonly pugQueueExpirations = new Map<PugQueueSize, PugQueueExpiration>();
   private readonly pugMatches = new Map<string, PugMatch>();
+  // Players who have been pulled from the queue for a match that is still being built (channels created,
+  // players moved). Until the match is registered in `pugMatches` this is the ONLY record that they are
+  // committed, so the join guard consults it to stop them being drafted into a second, simultaneous
+  // match during the multi-second channel-creation window — the exact race behind the duplicate-match bug.
+  private readonly pugReservedPlayerIds = new Set<string>();
   private pugQueueOperation: Promise<void> = Promise.resolve();
   private readonly pugMatchEndLocks = new Map<string, Promise<void>>();
   private pugMapPickOperation: Promise<void> = Promise.resolve();
@@ -102,6 +107,7 @@ export class TeamBot {
   private restartOperation?: Promise<void>;
 
   constructor(private readonly store: JsonStore) {
+    this.registerConnectionDiagnostics();
     this.client.on(Events.InteractionCreate, async (interaction) => {
       if (interaction.isChatInputCommand()) {
         if (interaction.commandName === 'elo') {
@@ -167,6 +173,20 @@ export class TeamBot {
         await interaction.reply({ content: message, flags: MessageFlags.Ephemeral });
       }
     });
+  }
+
+  // Connectivity to Discord is the single biggest driver of PUG weirdness: while a shard is disconnected
+  // the bot misses VOICE_STATE_UPDATE events (so its voice cache goes stale and players look "missing"),
+  // and on resume Discord replays buffered gateway events in a burst. Logging every lifecycle transition
+  // means a future "why did this happen" can be lined up against the exact disconnect/resume window.
+  private registerConnectionDiagnostics() {
+    this.client.on(Events.ShardDisconnect, (event, shardId) => console.warn(`[gateway] shard ${shardId} disconnected (code ${event?.code ?? 'unknown'}); voice-state cache may go stale until it reconnects.`));
+    this.client.on(Events.ShardReconnecting, (shardId) => console.warn(`[gateway] shard ${shardId} reconnecting…`));
+    this.client.on(Events.ShardResume, (shardId, replayedEvents) => console.warn(`[gateway] shard ${shardId} resumed; Discord replayed ${replayedEvents} buffered event(s), which may arrive as a burst.`));
+    this.client.on(Events.ShardReady, (shardId) => console.info(`[gateway] shard ${shardId} ready.`));
+    this.client.on(Events.ShardError, (error, shardId) => console.error(`[gateway] shard ${shardId} connection error:`, error));
+    this.client.on(Events.Error, (error) => console.error('[gateway] client error:', error));
+    this.client.on(Events.Warn, (message) => console.warn('[gateway] warning:', message));
   }
 
   async start() {
@@ -277,6 +297,7 @@ export class TeamBot {
       this.pugMatches.set(match.id, match);
       this.armPugMatchWatchdog(match);
       await this.store.upsertPugMatchLog(this.toPugMatchLog(match));
+      console.info(`[pug] Restored ongoing ${pugQueueLabel(match.size)} match ${formatPugMatchId(match.id)} (status ${log.status}, phase ${match.selectedMode ?? 'pre-vote'}); players: ${match.playerIds.join(', ')}.`);
       this.resumePugMatch(guild, match).catch((error) => console.warn(`Unable to resume PUG match ${match.id}:`, error));
     }
     if (this.pugMatches.size || lobbyCountNeedsRefresh) {
@@ -493,13 +514,45 @@ export class TeamBot {
     // events, so the cache is authoritative for "which voice channel is this user in". Default to it and
     // avoid a per-player REST round-trip on every move/poll. Pass { force: true } only where a stale read
     // could be costly (e.g. confirming a straggler before an abandon penalty).
-    if (!options.force) return { member, channelId: cachedChannelId };
+    //
+    // `reliable` tells the caller whether this reading can be trusted for a punitive decision. A forced
+    // REST fetch that fails (Discord unreachable — which this bot has seen repeatedly) falls back to the
+    // gateway cache, and that cache may be stale precisely because the same outage dropped the
+    // VOICE_STATE_UPDATE that would have shown the player joining. Marking such a read unreliable stops
+    // us from "abandoning" a player who is actually sitting in the queue voice channel.
+    if (!options.force) return { member, channelId: cachedChannelId, reliable: member !== null };
     const voiceState = await guild.voiceStates.fetch(userId, { force: true }).catch((error) => {
+      // A 404 is a definitive answer: the user has no voice state, i.e. they are in no channel. Trust it.
       if (isDiscordNotFoundError(error)) return null;
-      console.warn(`Unable to fetch fresh voice state for PUG player ${userId}; falling back to cache:`, error);
+      console.warn(`[pug] Unable to fetch fresh voice state for PUG player ${userId}; treating this read as unreliable so it cannot trigger an abandon:`, error);
       return undefined;
     });
-    return { member, channelId: voiceState === undefined ? cachedChannelId : voiceState?.channelId ?? null };
+    if (voiceState === undefined) return { member, channelId: cachedChannelId, reliable: false };
+    return { member, channelId: voiceState?.channelId ?? null, reliable: true };
+  }
+
+  private findActivePugMatchForUser(userId: string) {
+    for (const match of this.pugMatches.values()) {
+      if (match.playerIds.includes(userId)) return match;
+    }
+    return undefined;
+  }
+
+  private collectActivePugMatchPlayerIds() {
+    const ids = new Set<string>();
+    for (const match of this.pugMatches.values()) {
+      for (const playerId of match.playerIds) ids.add(playerId);
+    }
+    return ids;
+  }
+
+  // A player is "committed" if they are in a live match OR reserved for one that is still being built.
+  private isUserCommittedToPug(userId: string) {
+    return this.pugReservedPlayerIds.has(userId) || this.findActivePugMatchForUser(userId) !== undefined;
+  }
+
+  private releasePugReservations(userIds: Iterable<string>) {
+    for (const userId of userIds) this.pugReservedPlayerIds.delete(userId);
   }
 
   async getGuildMemberProfiles(userIds: string[]) {
@@ -937,6 +990,17 @@ export class TeamBot {
       ? interaction.member
       : guild.members.cache.get(interaction.user.id) ?? (await guild.members.fetch(interaction.user.id).catch(() => null));
     if (!member || member.user.bot) throw new Error('Only server members can join the PUG queue.');
+
+    // A player may only ever be in one active PUG match at a time. Letting someone who is already booked
+    // into a match (or reserved for one that is still spinning up) re-enter the queue is what produced the
+    // "duplicate match / falsely abandoned" bug: they get drafted into a second, simultaneous match, and
+    // whichever match they are not physically in then marks them abandoned for being busy in the other
+    // one. Reject the join outright.
+    if (this.isUserCommittedToPug(member.id)) {
+      console.info(`[pug] Rejected queue join for ${member.user.username} (${member.id}) into ${pugQueueLabel(size)}: already committed to an active/forming match.`);
+      throw new Error('You are already in an active PUG match. Finish (or have it cancelled) before joining the queue again.');
+    }
+
     const [activeBlock, voiceState] = await Promise.all([
       this.store.getPugActiveAbandonBlock(member.id),
       this.fetchPugMemberVoiceState(guild, member.id)
@@ -945,7 +1009,14 @@ export class TeamBot {
       throw new Error(`You are temporarily blocked from PUG queues until ${new Date(activeBlock.blockedUntil).toLocaleString('en-US', { timeZone: 'UTC' })} UTC because of a recent abandon.`);
     }
 
+    let queueLength = 0;
     await this.withPugQueueLock(async () => {
+      // Re-check under the lock: a match could have started (or reserved this user) between the check
+      // above and here.
+      if (this.isUserCommittedToPug(member.id)) {
+        throw new Error('You are already in an active PUG match. Finish (or have it cancelled) before joining the queue again.');
+      }
+
       for (const [queueSize, players] of this.pugQueues) {
         const existingIndex = players.findIndex((player) => player.userId === member.id);
         if (existingIndex >= 0) players.splice(existingIndex, 1);
@@ -955,21 +1026,28 @@ export class TeamBot {
       const queue = this.pugQueues.get(size) ?? [];
       queue.push({ userId: member.id, username: member.user.username, voiceChannelId: voiceState.channelId ?? undefined });
       this.pugQueues.set(size, queue);
+      queueLength = queue.length;
       for (const queueSize of pugQueueSizes) this.updatePugQueueCountdown(queueSize);
 
     });
 
+    console.info(`[pug] ${member.user.username} (${member.id}) joined ${pugQueueLabel(size)} queue (${queueLength}/${size}).`);
     this.requestPugQueueMessageRefresh(interaction.message);
   }
 
   private async leavePugQueue(interaction: import('discord.js').ButtonInteraction, size: PugQueueSize) {
+    let left = false;
+    let queueLength = 0;
     await this.withPugQueueLock(async () => {
       const queue = this.pugQueues.get(size) ?? [];
       const filtered = queue.filter((player) => player.userId !== interaction.user.id);
+      left = filtered.length !== queue.length;
+      queueLength = filtered.length;
       if (filtered.length) this.pugQueues.set(size, filtered);
       else this.pugQueues.delete(size);
       this.updatePugQueueCountdown(size);
     });
+    if (left) console.info(`[pug] ${interaction.user.username} (${interaction.user.id}) left ${pugQueueLabel(size)} queue (${queueLength}/${size}).`);
     this.requestPugQueueMessageRefresh(interaction.message);
   }
 
@@ -984,6 +1062,7 @@ export class TeamBot {
         this.finishPugQueueCountdown(size).catch((error) => console.warn(`Unable to finish ${pugQueueLabel(size)} PUG queue countdown:`, error));
       }, PUG_QUEUE_COUNTDOWN_MS);
       this.pugQueueCountdowns.set(size, { endsAt, timer });
+      console.info(`[pug] ${pugQueueLabel(size)} queue reached ${queue.length}/${size}; starting ${Math.round(PUG_QUEUE_COUNTDOWN_MS / 1000)}s match countdown.`);
       this.syncPugQueueCountdownRefresh();
       this.schedulePugQueueMessageRefresh(0);
       this.schedulePugQueueMessageRefresh(PUG_QUEUE_COUNTDOWN_MS);
@@ -1047,26 +1126,73 @@ export class TeamBot {
       }
 
       const queue = this.pugQueues.get(size) ?? [];
-      const matchCount = Math.floor(queue.length / size);
+
+      // Defense in depth against the duplicate-match bug: before forming matches, drop any queue entry
+      // that is a duplicate userId or belongs to someone already in an active match. Without this, a
+      // corrupted queue (e.g. buffered join events replayed in a burst after a reconnect) could deal the
+      // same player into two matches at once — exactly the failure we saw, where three overlapping
+      // matches were created within four seconds and their players were mass-marked "abandoned".
+      const activeMatchPlayerIds = this.collectActivePugMatchPlayerIds();
+      const seen = new Set<string>();
+      const eligible: PugQueuedPlayer[] = [];
+      const excluded: PugQueuedPlayer[] = [];
+      for (const player of queue) {
+        if (seen.has(player.userId) || activeMatchPlayerIds.has(player.userId) || this.pugReservedPlayerIds.has(player.userId)) {
+          excluded.push(player);
+          continue;
+        }
+        seen.add(player.userId);
+        eligible.push(player);
+      }
+      if (excluded.length) {
+        console.warn(`[pug] ${pugQueueLabel(size)} countdown: excluded ${excluded.length} ineligible queue entr${excluded.length === 1 ? 'y' : 'ies'} (already in a match or duplicated) before forming matches: ${excluded.map((player) => player.userId).join(', ')}`);
+      }
+
+      const matchCount = Math.floor(eligible.length / size);
       if (matchCount <= 0) {
+        // Persist the cleaned (deduped, no-longer-in-match) queue so the stale entries can't accumulate.
+        if (eligible.length) this.pugQueues.set(size, eligible);
+        else this.pugQueues.delete(size);
         this.updatePugQueueCountdown(size);
+        console.info(`[pug] ${pugQueueLabel(size)} countdown fired with only ${eligible.length}/${size} eligible players; not starting a match.`);
         return { playersForMatches: [] as PugQueuedPlayer[], matchCount: 0 };
       }
 
-      const playersForMatches = queue.splice(0, matchCount * size);
-      if (queue.length) this.pugQueues.set(size, queue);
+      const playersForMatches = eligible.slice(0, matchCount * size);
+      const leftover = eligible.slice(matchCount * size);
+      if (leftover.length) this.pugQueues.set(size, leftover);
       else this.pugQueues.delete(size);
+      // Reserve the drafted players synchronously, inside the queue lock, BEFORE the async match build
+      // begins. This closes the window in which a player is out of the queue but not yet in `pugMatches`
+      // and could otherwise be re-queued and double-booked. `startPugMatch` releases the reservation once
+      // the match is registered (or if the build fails).
+      for (const player of playersForMatches) this.pugReservedPlayerIds.add(player.userId);
       this.updatePugQueueCountdown(size);
       return { playersForMatches, matchCount };
     });
 
     const matchesToStart = countdownResult.playersForMatches.length
-      ? await this.createEloBalancedPugMatches(countdownResult.playersForMatches, size, countdownResult.matchCount)
+      ? await this.createEloBalancedPugMatches(countdownResult.playersForMatches, size, countdownResult.matchCount).catch((error) => {
+          // Reservations were taken under the lock above; if we fail before handing them to startPugMatch
+          // (which is what normally releases them) we must free them here or those players are locked out.
+          this.releasePugReservations(countdownResult.playersForMatches.map((player) => player.userId));
+          console.warn(`Unable to balance ${pugQueueLabel(size)} PUG matches; releasing reservations:`, error);
+          return [] as PugQueuedPlayer[][];
+        })
       : [];
+
+    if (matchesToStart.length) {
+      console.info(`[pug] Forming ${matchesToStart.length} ${pugQueueLabel(size)} match(es) from countdown; rosters: ${matchesToStart.map((players) => `[${players.map((player) => player.userId).join(', ')}]`).join(' ')}`);
+    }
 
     this.schedulePugQueueMessageRefresh(0);
     for (const players of matchesToStart) {
-      this.startPugMatch(guild, size, players).catch((error) => console.warn(`Unable to start ${pugQueueLabel(size)} PUG match:`, error));
+      this.startPugMatch(guild, size, players).catch((error) => {
+        // The match failed to spin up before it was registered; free its reserved players so a failed
+        // build can never permanently lock them out of the queue. They can re-join to be matched again.
+        this.releasePugReservations(players.map((player) => player.userId));
+        console.warn(`Unable to start ${pugQueueLabel(size)} PUG match:`, error);
+      });
     }
   }
 
@@ -1126,8 +1252,12 @@ export class TeamBot {
     const now = new Date().toISOString();
     const match: PugMatch = { id: matchId, size, playerIds, playerUsernames, playerRankLabels: playerRanks.labels, playerRankRoleIds: playerRanks.roleIds, categoryId: category.id, queueVoiceChannelId: queueVoice.id, textChannelId: text.id, teamVoiceChannelIds: [], modeVotes: new Map(), votes: new Map(), createdAt: now, updatedAt: now };
     this.pugMatches.set(matchId, match);
+    // The match is now discoverable via `pugMatches`, so the reservation has done its job — release it.
+    // (Any pre-registration failure releases it via the caller's .catch below.)
+    this.releasePugReservations(playerIds);
     await this.store.upsertPugMatchLog(this.toPugMatchLog(match));
     this.armPugMatchWatchdog(match);
+    console.info(`[pug] Created ${pugQueueLabel(size)} match ${matchDisplayId} (${matchId}); players: ${playerIds.map((id) => `${playerUsernames.get(id) ?? id} (${id})`).join(', ')}.`);
 
     try {
       await movePromise;
@@ -1183,15 +1313,30 @@ export class TeamBot {
       // The bulk check above reads the gateway-maintained voice-state cache. Before treating anyone as
       // missing — which can escalate to an abandon penalty — confirm the stragglers with a forced REST
       // fetch so a momentarily stale cache can never wrongly penalize a player who has actually joined.
+      const observedChannelIds = new Map<string, string | null>();
       if (missingPlayerIds.length) {
-        const confirmed = await Promise.all(missingPlayerIds.map(async (userId) => {
-          const { channelId } = await this.fetchPugMemberVoiceState(guild, userId, { force: true });
-          return channelId === match.queueVoiceChannelId ? null : userId;
+        const confirmations = await Promise.all(missingPlayerIds.map(async (userId) => {
+          const { channelId, reliable } = await this.fetchPugMemberVoiceState(guild, userId, { force: true });
+          return { userId, channelId, reliable, present: channelId === match.queueVoiceChannelId };
         }));
-        missingPlayerIds = confirmed.filter((userId): userId is string => userId !== null);
+        for (const confirmation of confirmations) observedChannelIds.set(confirmation.userId, confirmation.channelId);
+
+        // Only players we can RELIABLY confirm are not in the queue channel count as missing. When the
+        // forced fetch failed (Discord unreachable), the read is unreliable — treat them as "still here
+        // for now" so a connectivity blip can never mark an actually-present player as abandoned.
+        const unreliable = confirmations.filter((confirmation) => !confirmation.present && !confirmation.reliable);
+        if (unreliable.length) {
+          console.warn(`[pug] Match ${formatPugMatchId(match.id)}: could not reliably read voice state for ${unreliable.map((confirmation) => confirmation.userId).join(', ')} (Discord API failing); deferring any abandon decision this cycle.`);
+        }
+        missingPlayerIds = confirmations.filter((confirmation) => !confirmation.present && confirmation.reliable).map((confirmation) => confirmation.userId);
       }
 
-      if (!missingPlayerIds.length) return;
+      if (!missingPlayerIds.length) {
+        for (const userId of firstMissingAt.keys()) {
+          if (!abandonedMissingPlayerIds.has(userId)) console.info(`[pug] Match ${formatPugMatchId(match.id)}: ${match.playerUsernames.get(userId) ?? userId} rejoined the queue voice channel before the abandon grace elapsed.`);
+        }
+        return;
+      }
 
       const now = Date.now();
       for (const userId of missingPlayerIds) {
@@ -1200,6 +1345,7 @@ export class TeamBot {
           if (replacement) {
             abandonedMissingPlayerIds.delete(userId);
             firstUnreplacedMissingAt.delete(userId);
+            console.info(`[pug] Match ${formatPugMatchId(match.id)}: replacing abandoned ${match.playerUsernames.get(userId) ?? userId} with queued ${replacement.username} (${replacement.userId}).`);
             await this.replacePugPlayer(guild, match, userId, replacement);
             firstMissingAt.set(replacement.userId, Date.now());
             continue;
@@ -1207,14 +1353,19 @@ export class TeamBot {
 
           if (!firstUnreplacedMissingAt.has(userId)) firstUnreplacedMissingAt.set(userId, now);
           if (now - (firstUnreplacedMissingAt.get(userId) ?? now) >= PUG_UNREPLACED_PLAYER_CANCEL_MS) {
+            console.warn(`[pug] Match ${formatPugMatchId(match.id)}: no replacement found within ${Math.round(PUG_UNREPLACED_PLAYER_CANCEL_MS / 60000)}min for missing ${missingPlayerIds.join(', ')}; cancelling.`);
             await this.cancelPugMatchForInsufficientPlayers(guild, match, missingPlayerIds);
             return;
           }
           continue;
         }
-        if (!firstMissingAt.has(userId)) firstMissingAt.set(userId, now);
+        if (!firstMissingAt.has(userId)) {
+          firstMissingAt.set(userId, now);
+          console.info(`[pug] Match ${formatPugMatchId(match.id)}: ${match.playerUsernames.get(userId) ?? userId} (${userId}) not in queue voice (observed channel ${observedChannelIds.get(userId) ?? 'none'}); starting ${Math.round(PUG_ABANDON_GRACE_MS / 1000)}s grace before abandon.`);
+        }
         if (now - (firstMissingAt.get(userId) ?? now) < PUG_ABANDON_GRACE_MS) continue;
 
+        console.warn(`[pug] Match ${formatPugMatchId(match.id)}: marking ${match.playerUsernames.get(userId) ?? userId} (${userId}) ABANDONED after ${Math.round(PUG_ABANDON_GRACE_MS / 1000)}s missing (observed channel ${observedChannelIds.get(userId) ?? 'none'}, expected queue channel ${match.queueVoiceChannelId}).`);
         const replacement = await this.pullPugReplacement(match);
         await this.recordPugAbandon(guild, match, userId, replacement);
         firstMissingAt.delete(userId);
@@ -1240,7 +1391,9 @@ export class TeamBot {
       const queue = this.pugQueues.get(match.size) ?? [];
       while (queue.length) {
         const candidate = queue.shift()!;
-        if (!match.playerIds.includes(candidate.userId) && !(await this.store.getPugActiveAbandonBlock(candidate.userId))) {
+        // Skip anyone already committed to a match (this one or another) or reserved for a forming one, so
+        // a replacement can never pull a player into a second simultaneous match.
+        if (!this.isUserCommittedToPug(candidate.userId) && !(await this.store.getPugActiveAbandonBlock(candidate.userId))) {
           if (queue.length) this.pugQueues.set(match.size, queue);
           else this.pugQueues.delete(match.size);
           this.updatePugQueueCountdown(match.size);
@@ -1257,6 +1410,7 @@ export class TeamBot {
 
   private async cancelPugMatchForInsufficientPlayers(guild: Guild, match: PugMatch, missingPlayerIds: string[]) {
     if (!this.pugMatches.has(match.id)) return;
+    console.warn(`[pug] Cancelling match ${formatPugMatchId(match.id)} for insufficient players; still missing: ${missingPlayerIds.map((userId) => `${match.playerUsernames.get(userId) ?? userId} (${userId})`).join(', ')}.`);
     this.stopPugVoteTimers(match);
     const text = await guild.channels.fetch(match.textChannelId).catch(() => null);
     const missingList = missingPlayerIds.map((userId) => `<@${userId}>`).join(', ');

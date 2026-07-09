@@ -9,7 +9,7 @@ export type CapturedLog = {
   createdAt: string;
 };
 
-const maxLogs = 500;
+const maxLogs = 3000;
 const logs: CapturedLog[] = [];
 let nextLogId = 1;
 let installed = false;
