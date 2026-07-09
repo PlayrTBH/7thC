@@ -482,7 +482,7 @@ export function createWebApp(bot: TeamBotApi, store: JsonStore) {
           memberCount: (await store.getTeamMembers(team.id)).length
         }))
       );
-      res.send(layout('Administrator', administratorPage(teamSummaries, access, roles, settings.adminRoleId, settings.pugs), { user: req.session.discordUser, isAdmin: true, active: 'administrator' }));
+      res.send(layout('Administrator', administratorPage(teamSummaries, access, roles, settings.adminRoleId), { user: req.session.discordUser, isAdmin: true, active: 'administrator' }));
     } catch (error) {
       next(error);
     }
@@ -514,11 +514,9 @@ export function createWebApp(bot: TeamBotApi, store: JsonStore) {
           .split(/\r?\n|,/)
           .map((map) => map.trim())
           .filter(Boolean),
-        elo: {
-          ...existingElo,
-          finalRoundMultiplier: parseDecimalInRange(req.body.finalRoundMultiplier, 'Final Round ELO value', 0, 5),
-          cashoutMultiplier: parseDecimalInRange(req.body.cashoutMultiplier, 'Cashout ELO value', 0, 5)
-        },
+        // ELO scoring (including the mode value multipliers) is owned solely by the ELO settings form now,
+        // so preserve it untouched here instead of re-parsing multipliers from this queue-settings form.
+        elo: existingElo,
         abandons: {
           eloPenalty: parsePositiveInteger(req.body.abandonEloPenalty, 'Abandon ELO penalty', 0),
           blockMinutes: parsePositiveInteger(req.body.abandonBlockMinutes, 'Abandon queue block minutes', 0)
@@ -527,7 +525,7 @@ export function createWebApp(bot: TeamBotApi, store: JsonStore) {
         seasons: existing?.seasons
       };
       await store.updatePugSettings(pugs);
-      res.redirect('/administrator#pugs');
+      res.redirect('/administrator/pugs#settings');
     } catch (error) {
       next(error);
     }
@@ -536,7 +534,7 @@ export function createWebApp(bot: TeamBotApi, store: JsonStore) {
   app.post('/administrator/pugs/publish', requireAuth, requireGuildAdministrator(bot), async (_req, res, next) => {
     try {
       await bot.publishPugQueueMessage();
-      res.redirect('/administrator#pugs');
+      res.redirect('/administrator/pugs#settings');
     } catch (error) {
       next(error);
     }
@@ -544,10 +542,10 @@ export function createWebApp(bot: TeamBotApi, store: JsonStore) {
 
   app.get('/administrator/pugs', requireAuth, requireGuildAdministrator(bot), async (req, res, next) => {
     try {
-      const [state, ratings, eloSettings, abandonLogs] = await Promise.all([bot.getPugAdminState(), store.getPugEloRatings(), store.getPugEloSettings(), store.getPugAbandonLogs()]);
+      const [state, ratings, eloSettings, abandonLogs, adminSettings] = await Promise.all([bot.getPugAdminState(), store.getPugEloRatings(), store.getPugEloSettings(), store.getPugAbandonLogs(), store.getAdministratorSettings()]);
       const activeMatches = state.activeMatches.map((match) => addAdminPugEloPreview(match, ratings, eloSettings));
       const playerSearch = buildPugPlayerSearchState(state.history, ratings, eloSettings, String(req.query.q ?? ''), String(req.query.playerId ?? ''));
-      res.send(layout('PUG administration', administratorPugsPage(activeMatches, state.history, ratings, eloSettings, playerSearch, abandonLogs), { user: req.session.discordUser, isAdmin: true, active: 'administrator' }));
+      res.send(layout('PUG administration', administratorPugsPage(activeMatches, state.history, ratings, eloSettings, playerSearch, abandonLogs, adminSettings.pugs), { user: req.session.discordUser, isAdmin: true, active: 'administrator' }));
     } catch (error) {
       next(error);
     }
@@ -689,8 +687,11 @@ export function createWebApp(bot: TeamBotApi, store: JsonStore) {
       const players = buildPugPlayerSearchEntries(history, ratings, eloSettings);
       const stats = buildPugPlayerStats(userId, players, history, ratings, eloSettings, rankSettings, getTopMasterUserIds(ratings, rankSettings.masterEnabled ? rankSettings.masterPlayerCount : 0));
       const profile = profiles[0];
-      const eloGraph = buildPugEloGraphState(userId, history, activeSeason, rankSettings, parsePugEloGraphRange(req.query.eloRange));
-      res.send(layout(`${profile?.displayName ?? stats.player.username ?? 'Player'} profile`, leaderboardPlayerProfilePage(stats, profile, badges, selectedBadgeIds, eloGraph), { user: req.session.discordUser, isAdmin: administratorAccess.isAdmin, active: 'leaderboard' }));
+      // Build every range up front so the range selector can switch instantly on the client instead of
+      // reloading the whole page. Each build just re-scans the already-loaded history, so this is cheap.
+      const activeEloRange = parsePugEloGraphRange(req.query.eloRange);
+      const eloGraphs = ELO_GRAPH_RANGES.map((range) => buildPugEloGraphState(userId, history, activeSeason, rankSettings, range.id));
+      res.send(layout(`${profile?.displayName ?? stats.player.username ?? 'Player'} profile`, leaderboardPlayerProfilePage(stats, profile, badges, selectedBadgeIds, eloGraphs, activeEloRange), { user: req.session.discordUser, isAdmin: administratorAccess.isAdmin, active: 'leaderboard' }));
     } catch (error) {
       next(error);
     }
@@ -1795,8 +1796,7 @@ function administratorPage(
   teamSummaries: Array<{ team: Team; memberCount: number }>,
   access: AdministratorAccess,
   roles: Array<{ id: string; name: string; managed: boolean; position: number }>,
-  adminRoleId?: string,
-  pugSettings?: PugSettings
+  adminRoleId?: string
 ) {
   return `<p><a href="/events">← Back to events</a></p>
     <section class="card">
@@ -1809,9 +1809,8 @@ function administratorPage(
     </section>
     <section class="card" id="pugs">
       <h2>PUG administration</h2>
-      <p><small>Review full PUG match history, inspect ongoing matches, delete or reset live matches, and force teams or captains from the dedicated administrator-only PUG section.</small></p>
+      <p><small>Queue &amp; abandon settings, ELO scoring, ranks, live matches, and full match history are all managed together in the dedicated administrator-only PUG section.</small></p>
       <div class="admin-team-actions"><a class="button" href="/administrator/pugs">Open PUG administration</a><a class="button secondary" href="/administrator/ranks">Edit ranks and icons</a></div>
-      ${administratorPugSettingsForm(pugSettings)}
     </section>
     ${access.isOwner ? administratorSettingsForm(roles, adminRoleId) : ''}`;
 }
@@ -1849,25 +1848,17 @@ function administratorSettingsForm(roles: Array<{ id: string; name: string; mana
 
 
 function administratorPugSettingsForm(settings?: PugSettings) {
-  return `<div class="subsection">
-    <h3>PUG queue settings</h3>
-    <p><small>Configure the Discord text channel where the bot posts the interactive PUG queue message and maintain the map pool used for completed lobbies.</small></p>
-    <form method="post" action="/administrator/pugs" class="stack-form">
+  // Queue channel, map pool and abandon penalties live here. ELO scoring — including the Final Round /
+  // Cashout mode value multipliers — lives with the rest of the ELO formula in the ELO administration
+  // section, so it is configured in exactly one place rather than being split across two forms.
+  return `<p><small>Set the Discord text channel where the bot posts the interactive PUG queue message, maintain the map pool used for completed lobbies, and configure abandon penalties. ELO scoring (including Final Round and Cashout mode values) is set in the ELO administration section below.</small></p>
+    <form method="post" action="/administrator/pugs" class="stacked-form">
       <label>PUG queue text channel ID
         <input name="queueChannelId" value="${escapeHtml(settings?.queueChannelId ?? '')}" placeholder="Discord text channel ID" />
       </label>
       <label>Map pool
         <textarea name="mapPool" rows="8" placeholder="One map per line">${escapeHtml((settings?.mapPool ?? []).join('\n'))}</textarea>
       </label>
-      <div class="inline-form">
-        <label>Final Round ELO value
-          <input name="finalRoundMultiplier" type="number" min="0" max="5" step="0.05" value="${formatMultiplierInput(settings?.elo?.finalRoundMultiplier ?? 1)}" />
-        </label>
-        <label>Cashout ELO value
-          <input name="cashoutMultiplier" type="number" min="0" max="5" step="0.05" value="${formatMultiplierInput(settings?.elo?.cashoutMultiplier ?? 1.25)}" />
-        </label>
-      </div>
-      <p><small>These multipliers scale ELO value by mode. Use <code>1</code> for normal value; Cashout defaults to <code>1.25</code>, which boosts first-place and second-place rewards without increasing losses.</small></p>
       <div class="inline-form">
         <label>Abandon ELO penalty
           <input name="abandonEloPenalty" type="number" min="0" step="1" value="${settings?.abandons?.eloPenalty ?? 0}" />
@@ -1884,19 +1875,22 @@ function administratorPugSettingsForm(settings?: PugSettings) {
     </form>
     ${settings?.queueMessageId ? `<p><small>Current queue message ID: <code>${escapeHtml(settings.queueMessageId)}</code></small></p>` : ''}
     ${settings?.leaderboardChannelId ? `<p><small>Leaderboard channel ID: <code>${escapeHtml(settings.leaderboardChannelId)}</code></small></p>` : ''}
-    ${settings?.leaderboardMessageId ? `<p><small>Leaderboard message ID: <code>${escapeHtml(settings.leaderboardMessageId)}</code></small></p>` : ''}
-  </div>`;
+    ${settings?.leaderboardMessageId ? `<p><small>Leaderboard message ID: <code>${escapeHtml(settings.leaderboardMessageId)}</code></small></p>` : ''}`;
 }
 
 
-function administratorPugsPage(activeMatches: AdminPugMatchLog[], history: PugMatchLog[], ratings: PugEloRating[], eloSettings: PugEloSettings, playerSearch: PugPlayerSearchState, abandonLogs: PugAbandonLog[]) {
+function administratorPugsPage(activeMatches: AdminPugMatchLog[], history: PugMatchLog[], ratings: PugEloRating[], eloSettings: PugEloSettings, playerSearch: PugPlayerSearchState, abandonLogs: PugAbandonLog[], pugSettings?: PugSettings) {
   return `<p><a href="/administrator">← Back to administrator</a></p>
     <section class="card">
       <h2>Ongoing PUG matches</h2>
       ${activeMatches.length ? `<div class="management-list">${activeMatches.map(pugActiveMatchCard).join('')}</div>` : '<p>No PUG matches are currently running.</p>'}
     </section>
+    <section class="card" id="settings">
+      <h2>Queue &amp; abandon settings</h2>
+      ${administratorPugSettingsForm(pugSettings)}
+    </section>
     <section class="card" id="elo">
-      <h2>PUG ELO administration</h2>
+      <h2>ELO administration</h2>
       ${pugEloAdminPanel(ratings, eloSettings, playerSearch)}
     </section>
     <section class="card" id="abandons">
@@ -1920,7 +1914,7 @@ function pugActiveMatchCard(match: AdminPugMatchLog) {
     </div>
     <details>
       <summary>Force change teams</summary>
-      <form method="post" action="/administrator/pugs/${encodeURIComponent(match.id)}/teams" class="stack-form">
+      <form method="post" action="/administrator/pugs/${encodeURIComponent(match.id)}/teams" class="stacked-form">
         <label>Teams <small>One team per line. Use Discord user IDs separated by spaces, commas, or mentions. Every player must appear exactly once.</small>
           <textarea name="teams" rows="6" placeholder="123 456 789&#10;987 654 321">${escapeHtml(teamText)}</textarea>
         </label>
@@ -1929,7 +1923,7 @@ function pugActiveMatchCard(match: AdminPugMatchLog) {
     </details>
     <details>
       <summary>Force change captains</summary>
-      <form method="post" action="/administrator/pugs/${encodeURIComponent(match.id)}/captains" class="stack-form">
+      <form method="post" action="/administrator/pugs/${encodeURIComponent(match.id)}/captains" class="stacked-form">
         <label>Captain user IDs <small>One captain per line or separated by commas/spaces.</small>
           <textarea name="captainIds" rows="4" placeholder="123456789&#10;987654321">${escapeHtml(captainsText)}</textarea>
         </label>
@@ -2143,7 +2137,7 @@ function leaderboardRankBadge(rank: PugPlayerRank) {
   return `<span class="rank-badge leaderboard-emblem-only rank-${rankClassId(rank.id)}${rank.isMaster ? ' master-rank' : ''}" title="${escapeHtml(rank.label)}"><img class="rank-icon" src="${escapeHtml(rank.iconDataUrl)}" alt="${escapeHtml(rank.label)}" /></span>`;
 }
 
-function leaderboardPlayerProfilePage(stats: PugPlayerStats, profile: { displayName?: string; username?: string; avatarUrl?: string } | undefined, badges: PugUserBadge[], selectedBadgeIds: string[], eloGraph: PugEloGraphState) {
+function leaderboardPlayerProfilePage(stats: PugPlayerStats, profile: { displayName?: string; username?: string; avatarUrl?: string } | undefined, badges: PugUserBadge[], selectedBadgeIds: string[], eloGraphs: PugEloGraphState[], activeEloRange: PugEloGraphRange) {
   const displayName = profile?.displayName ?? stats.player.username ?? stats.player.userId;
   const profileClasses = ['card', 'leaderboard-profile-section', `profile-${rankClassId(stats.rank.id)}`];
   if (stats.rank.isMaster) profileClasses.push('profile-master');
@@ -2169,34 +2163,67 @@ function leaderboardPlayerProfilePage(stats: PugPlayerStats, profile: { displayN
     ${displayedBadgesPanel(badges, selectedBadgeIds)}
     ${pugPlayerStatsTables(stats)}
   </section>
-  ${pugEloGraphSection(stats, eloGraph)}`;
+  ${pugEloGraphSection(stats, eloGraphs, activeEloRange)}`;
 }
 
 
-function pugEloGraphSection(stats: PugPlayerStats, graph: PugEloGraphState) {
-  const activeRange = ELO_GRAPH_RANGES.find((range) => range.id === graph.range) ?? ELO_GRAPH_RANGES[ELO_GRAPH_RANGES.length - 1];
-  const rangeLinks = ELO_GRAPH_RANGES.map((range) => {
+function pugEloGraphSection(stats: PugPlayerStats, graphs: PugEloGraphState[], activeRange: PugEloGraphRange) {
+  const graphByRange = new Map(graphs.map((graph) => [graph.range, graph]));
+  const activeGraph = graphByRange.get(activeRange) ?? graphs[graphs.length - 1];
+  const rangeButtons = ELO_GRAPH_RANGES.map((range) => {
+    // Keep a real href so the selector still works with JavaScript disabled; the script below intercepts
+    // the click to switch ranges instantly without reloading the page.
     const href = `/leaderboard/players/${encodeURIComponent(stats.player.userId)}?eloRange=${encodeURIComponent(range.id)}`;
-    return `<a class="elo-range-option${range.id === graph.range ? ' active' : ''}" href="${href}">${escapeHtml(range.label)}</a>`;
+    return `<a class="elo-range-option${range.id === activeRange ? ' active' : ''}" href="${href}" data-elo-range-button="${range.id}">${escapeHtml(range.label)}</a>`;
   }).join('');
-  const latest = graph.points.at(-1);
-  const first = graph.points[0];
-  const change = latest && first ? latest.rating - first.before : 0;
-  return `<section class="card elo-graph-card">
+  const panels = ELO_GRAPH_RANGES.map((range) => {
+    const graph = graphByRange.get(range.id);
+    if (!graph) return '';
+    const latest = graph.points.at(-1);
+    const first = graph.points[0];
+    const change = latest && first ? latest.rating - first.before : 0;
+    const body = graph.points.length
+      ? `<p class="elo-graph-window"><small>${escapeHtml(range.label)} · ${formatDateTime(graph.rangeStart)} to ${formatDateTime(graph.rangeEnd)}</small></p>
+      <div class="elo-graph-summary stat-grid">
+        <div class="stat-card"><small>Visible matches</small><strong>${graph.points.length}</strong></div>
+        <div class="stat-card"><small>Season matches</small><strong>${graph.totalSeasonMatches}</strong></div>
+        <div class="stat-card"><small>Latest shown ELO</small><strong>${formatElo(latest?.rating ?? stats.player.rating)}</strong></div>
+        <div class="stat-card"><small>Range change</small><strong class="${change >= 0 ? 'elo-gain' : 'elo-loss'}">${change >= 0 ? '+' : ''}${change}</strong></div>
+      </div>
+      ${pugEloGraphSvg(graph.points, graph.rankStartRatings)}`
+      : `<p>No completed matches with ELO changes for this player in the selected ${escapeHtml(range.label.toLowerCase())} window.</p>`;
+    return `<div class="elo-graph-range-panel" data-elo-range-panel="${range.id}"${range.id === activeRange ? '' : ' hidden'}>${body}</div>`;
+  }).join('');
+  return `<section class="card elo-graph-card" data-elo-graph>
     <div class="section-heading-row">
       <div>
         <h2>Season ELO graph</h2>
-        <p><small>${escapeHtml(graph.activeSeason.label)} · ${escapeHtml(activeRange.label)} · ${formatDateTime(graph.rangeStart)} to ${formatDateTime(graph.rangeEnd)}</small></p>
+        <p><small>${escapeHtml(activeGraph.activeSeason.label)}</small></p>
       </div>
-      <nav class="elo-range-selector" aria-label="ELO graph range">${rangeLinks}</nav>
+      <nav class="elo-range-selector" aria-label="ELO graph range">${rangeButtons}</nav>
     </div>
-    ${graph.points.length ? `<div class="elo-graph-summary stat-grid">
-      <div class="stat-card"><small>Visible matches</small><strong>${graph.points.length}</strong></div>
-      <div class="stat-card"><small>Season matches</small><strong>${graph.totalSeasonMatches}</strong></div>
-      <div class="stat-card"><small>Latest shown ELO</small><strong>${formatElo(latest?.rating ?? stats.player.rating)}</strong></div>
-      <div class="stat-card"><small>Range change</small><strong class="${change >= 0 ? 'elo-gain' : 'elo-loss'}">${change >= 0 ? '+' : ''}${change}</strong></div>
-    </div>
-    ${pugEloGraphSvg(graph.points, graph.rankStartRatings)}` : `<p>No completed matches with ELO changes for this player in the selected ${escapeHtml(activeRange.label.toLowerCase())} window.</p>`}
+    ${panels}
+    <script>
+      (() => {
+        const card = document.currentScript.closest('[data-elo-graph]');
+        if (!card) return;
+        const buttons = card.querySelectorAll('[data-elo-range-button]');
+        const panels = card.querySelectorAll('[data-elo-range-panel]');
+        const show = (rangeId) => {
+          panels.forEach((panel) => { panel.hidden = panel.dataset.eloRangePanel !== rangeId; });
+          buttons.forEach((button) => { button.classList.toggle('active', button.dataset.eloRangeButton === rangeId); });
+        };
+        buttons.forEach((button) => {
+          button.addEventListener('click', (event) => {
+            event.preventDefault();
+            show(button.dataset.eloRangeButton);
+            const url = new URL(window.location.href);
+            url.searchParams.set('eloRange', button.dataset.eloRangeButton);
+            window.history.replaceState({}, '', url);
+          });
+        });
+      })();
+    </script>
   </section>`;
 }
 
@@ -3196,20 +3223,18 @@ function manageTeamPage(
 ) {
   return `<p><a href="${canManageAllTeams ? '/administrator' : '/team'}">← Back to ${canManageAllTeams ? 'administrator' : 'team'}</a></p>
     <section class="card">
-      <h2>Team name</h2>
-      <p><small>Rename the Discord role and private team channels for this team.</small></p>
+      <h2>Team identity</h2>
+      <p><small>Rename the Discord role and private team channels, or recolor the team's role.</small></p>
       <form method="post" action="/teams/${encodeURIComponent(team.id)}/name" class="inline-form">
         <label>Team name <input name="teamName" maxlength="80" value="${escapeHtml(team.name)}" required /></label>
         <button type="submit">Change name</button>
       </form>
-    </section>
-
-    <section class="card">
-      <h2>Team role color</h2>
-      <form method="post" action="/teams/${encodeURIComponent(team.id)}/color" class="inline-form">
-        <label>Color <input type="color" name="roleColor" value="${escapeHtml(team.roleColor ?? '#5865F2')}" /></label>
-        <button type="submit">Change color</button>
-      </form>
+      <div class="subsection">
+        <form method="post" action="/teams/${encodeURIComponent(team.id)}/color" class="inline-form">
+          <label>Role color <input type="color" name="roleColor" value="${escapeHtml(team.roleColor ?? '#5865F2')}" /></label>
+          <button type="submit">Change color</button>
+        </form>
+      </div>
     </section>
 
     <section class="card">
